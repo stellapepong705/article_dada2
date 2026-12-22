@@ -1,0 +1,217 @@
+---
+title: "Script 16S: tutoriel DADA2 de l'article Characterization of vaginal 
+prokaryotes and eukaryotes microbiota and its link to sexually transmitted infections"
+output: github_document
+---
+```{r}
+library(dada2); packageVersion("dada2") # package du tutoriel : débruitage des lectures et création des ASV 
+```
+
+```{r}
+path16S <- "/home/rstudio/article_dada2/data/fastq_16S" # dossier des fastq 16S
+list.files(path16S) # list.files() : liste le contenu du dossier, pour vérifier
+```
+
+```{r}
+# Forward and reverse fastq filenames have format: SAMPLENAME_1.fastq.gz and SAMPLENAME_2.fastq.gz
+fnFs16S <- sort(list.files(path16S, pattern="_1.fastq.gz", full.names = TRUE)) # sort() : tri alphabétique, pour que forward et reverse restent dans le même ordre
+fnRs16S <- sort(list.files(path16S, pattern="_2.fastq.gz", full.names = TRUE))
+# Extract sample names, assuming filenames have format: SAMPLENAME_XXX.fastq
+sample.names16S <- sapply(strsplit(basename(fnFs16S), "_"), `[`, 1)
+```
+
+
+```{r}
+ # Qualité des lectures
+# But : voir où la qualité baisse, pour justifier les longueurs de coupe
+plotQualityProfile(fnFs16S[1:2]) # qualité de chaque base le long des lectures forward
+```
+
+
+```{r}
+plotQualityProfile(fnRs16S[1:2]) # qualité de chaque base le long des lectures reverse
+```
+
+```{r}
+# Place filtered files in filtered/ subdirectory
+#Filtrage et troncature
+# But : couper les lectures et éliminer celles de mauvaise qualité.
+filtFs16S <- file.path(path16S, "filtered", paste0(sample.names16S, "_F_filt.fastq.gz"))
+filtRs16S <- file.path(path16S, "filtered", paste0(sample.names16S, "_R_filt.fastq.gz"))
+names(filtFs16S) <- sample.names16S
+names(filtRs16S) <- sample.names16S
+
+#file.path() : fabrique un chemin de fichier
+```
+
+```{r}
+out16S <- filterAndTrim(fnFs16S, filtFs16S, fnRs16S, filtRs16S, truncLen=c(300,240),
+              maxN=0, maxEE=c(2,2), truncQ=2, rm.phix=TRUE,
+              compress=TRUE, multithread= FALSE) 
+head(out16S)
+
+# filterAndTrim() : truncLen = longueurs de coupe (valeurs de l'article pour le 16S) ; maxN = 0 : aucune base N ;
+# maxEE = 2 : max 2 erreurs attendues par lecture ; truncQ = 2 : coupe à la 1re base de mauvaise qualité ;
+# rm.phix : retire le PhiX (contrôle de séquençage)
+```
+
+the error rates
+```{r}
+# . Taux d'erreur
+# But : apprendre les erreurs du séquenceur
+errF16S <- learnErrors(filtFs16S, multithread=TRUE) # learnErrors() : estime la probabilité d'erreur de chaque substitution
+```
+
+
+```{r}
+errR16S <- learnErrors(filtRs16S, multithread=TRUE)
+```
+
+```{r}
+plotErrors(errF16S, nominalQ=TRUE) # points = erreurs observées, ligne noire = modèle : doit décroître avec la qualité
+```
+
+
+sample inference
+```{r}
+# But : séparer les vraies séquences des erreurs de séquençage
+dadaFs16S <- dada(filtFs16S, err=errF16S, multithread=TRUE)  # dada() : algorithme principal de débruitage
+```
+
+
+```{r}
+dadaRs16S <- dada(filtRs16S, err=errR16S, multithread=TRUE)
+```
+
+```{r}
+dadaFs16S[[1]]  # résumé du 1er échantillon : nombre de variantes trouvées
+```
+
+merges and paired reads
+```{r}
+# Fusion des lectures forward et reverse
+# But : réunir chaque paire grâce à leur zone de chevauchement.
+mergers16S <- mergePairs(dadaFs16S, filtFs16S, dadaRs16S, filtRs16S, verbose=TRUE)
+# Inspect the merger data.frame from the first sample
+head(mergers16S[[1]])
+# mergePairs() : fusionne les paires
+
+```
+
+construct sequence table 
+```{r}
+#  Table des séquences
+# But : construire le tableau échantillons x ASV.
+seqtab16S <- makeSequenceTable(mergers16S)   # makeSequenceTable() : nombre de lectures de chaque ASV dans chaque échantillon
+dim(seqtab16S) # dim() : nombre d'échantillons et d'ASV
+
+```
+
+```{r}
+# Inspect distribution of sequence lengths
+table(nchar(getSequences(seqtab16S))) # longueurs des ASV 
+```
+
+remove chimeras
+```{r}
+#  Suppression des chimères
+# But : retirer les séquences artificielles formées pendant la PCR
+seqtab.nochim16S <- removeBimeraDenovo(seqtab16S, method="consensus", multithread=TRUE, verbose=TRUE)
+dim(seqtab.nochim16S)
+```
+
+```{r}
+sum(seqtab.nochim16S)/sum(seqtab16S)
+```
+
+Track reads through the pipeline
+```{r}
+#  Suivi des lectures
+# But : voir combien de lectures restent après chaque étape.
+getN16S <- function(x) sum(getUniques(x)) # getN18S() : fonction qui compte le nombre total de lectures
+track16S <- cbind(out16S, sapply(dadaFs16S, getN16S), sapply(dadaRs16S, getN16S), sapply(mergers16S, getN16S), rowSums(seqtab.nochim16S))
+
+# If processing a single sample, remove the sapply calls: e.g. replace sapply(dadaFs, getN) with getN(dadaFs)
+
+colnames(track16S) <- c("input", "filtered", "denoisedF", "denoisedR", "merged", "nonchim")
+rownames(track16S) <- sample.names16S
+head(track16S)
+```
+
+Assign taxonomy
+
+```{r}
+#  Taxonomie 
+# assignTaxonomy() avec SILVA, 
+taxa16S <- assignTaxonomy(seqtab.nochim16S, "/home/rstudio/tutoriel_dada2/silva_nr99_v138.2_toGenus_trainset.fa.gz?download=1", multithread=TRUE)
+```
+
+```{r}
+taxa.print16S <- taxa16S # Removing sequence rownames for display only
+rownames(taxa.print16S) <- NULL
+head(taxa.print16S)
+```
+
+
+```{r}
+#  Phyloseq (comme dans le tutoriel)
+# But : réunir table d'ASV, données des échantillons et taxonomie dans un seul objet.
+library(phyloseq)    # regroupe table d'ASV, taxonomie et données des échantillons
+library(Biostrings)  # manipuler des séquences ADN
+library(ggplot2)     # graphiques
+library(readxl)      # lire les fichiers Excel
+library(vegan)       # indices de diversité
+theme_set(theme_bw())   # fond blanc pour les graphiques
+dir.create("figures", showWarnings = FALSE)
+
+
+# 1. Données des échantillons (groupes CC / DC / PC)
+
+sra  <- read.csv("SraRunTable (1).csv", check.names = FALSE, stringsAsFactors = FALSE)   # read.csv() : lit un fichier csv
+clin <- read_excel("41598_2025_14573_MOESM1_ESM.xlsx", sheet = "Participants", skip = 2, n_max = 48)  # skip = lignes de titre à sauter
+clin <- as.data.frame(clin)
+names(clin) <- trimws(names(clin))                    # trimws() : enlève les espaces parasites
+clin[["Library Name"]] <- paste0("GM1926-", clin$ID)  # le "Library Name" du SRA (GM1926-10) correspond à l'ID 10 de l'article
+
+meta <- merge(sra, clin, by = "Library Name")         # merge() : relie les deux tableaux par la colonne commune
+rownames(meta) <- meta$Run                            # les noms de lignes = numéros SRR, comme dans seqtab
+meta$Subgroup <- factor(meta$Subgroup, levels = c("CC", "DC", "PC"))   # CC = témoins, DC = dysbiose, PC = pathogènes
+
+stopifnot(all(rownames(seqtab.nochim16S) %in% rownames(meta)))   # stopifnot() : s'arrête si un échantillon n'a pas ses données
+table(meta[rownames(seqtab.nochim16S), "Subgroup"])              # attendu : 16 / 16 / 16 comme dans larticle
+
+```
+
+
+```{r}
+# 2. Phyloseq (comme dans le tutoriel DADA2)
+
+samdf <- meta[rownames(seqtab.nochim16S), ]   # données des échantillons, dans le même ordre que la table d'ASV
+
+# phyloseq() : réunit table d'ASV, données des échantillons et taxonomie dans un seul objet
+ps <- phyloseq(otu_table(seqtab.nochim16S, taxa_are_rows = FALSE), sample_data(samdf), tax_table(taxa16S))
+
+dna <- Biostrings::DNAStringSet(taxa_names(ps))   # séquences ADN des ASV, gardées à part
+names(dna) <- taxa_names(ps)
+ps <- merge_phyloseq(ps, dna)
+taxa_names(ps) <- paste0("ASV", seq(ntaxa(ps)))   # ASV1, ASV2...
+ps
+
+# Diversité alpha par groupe (Shannon et Simpson)
+plot_richness(ps, x = "Subgroup", measures = c("Shannon", "Simpson"), color = "Subgroup")
+
+# Abondances relatives, puis ordination NMDS (distance de Bray-Curtis)
+ps.prop <- transform_sample_counts(ps, function(otu) otu / sum(otu))
+ord.nmds.bray <- ordinate(ps.prop, method = "NMDS", distance = "bray")
+plot_ordination(ps.prop, ord.nmds.bray, color = "Subgroup", title = "Bray NMDS")
+
+# Les 20 ASV les plus abondantes, par famille
+top20 <- names(sort(taxa_sums(ps), decreasing = TRUE))[1:20]
+ps.top20 <- transform_sample_counts(ps, function(OTU) OTU / sum(OTU))
+ps.top20 <- prune_taxa(top20, ps.top20)
+plot_bar(ps.top20, x = "ID", fill = "Family") + facet_wrap(~Subgroup, scales = "free_x")
+
+```
+
+
+

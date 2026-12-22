@@ -1,0 +1,178 @@
+---
+title: "Script 18S: tutoriel DADA2 de l'article Characterization of vaginal 
+prokaryotes and eukaryotes microbiota and its link to sexually transmitted infections"
+output: github_document
+---
+
+```{r}
+# 1. Préparation
+# But : charger les packages et repérer les fichiers fastq 18S.
+library(dada2)      # package du tutoriel : débruitage des lectures et création des ASV
+library(ggplot2)    # graphiques
+library(readxl)     # lire les fichiers Excel de l'article
+
+path18S <- "/home/rstudio/article_dada2/data/fastq_18S"   # dossier des fastq 18S
+list.files(path18S)                                        # list.files() : liste le contenu du dossier, pour vérifier
+# sort() : tri alphabétique, pour que forward et reverse restent dans le même ordre
+fnFs18S <- sort(list.files(path18S, pattern = "_1.fastq.gz", full.names = TRUE))
+fnRs18S <- sort(list.files(path18S, pattern = "_2.fastq.gz", full.names = TRUE))
+# basename() : nom du fichier sans le dossier ; strsplit() : coupe le nom au "_" ; on garde le 1er morceau (le SRR)
+sample.names18S <- sapply(strsplit(basename(fnFs18S), "_"), `[`, 1)
+length(fnFs18S)   # doit afficher 48
+
+```
+
+```{r}
+# 2. Qualité des lectures
+# But : voir où la qualité baisse, pour justifier les longueurs de coupe.
+plotQualityProfile(fnFs18S[1:2])   # qualité de chaque base le long des lectures forward
+plotQualityProfile(fnRs18S[1:2])   # idem pour les reverse
+
+```
+
+
+```{r}
+# 3. Filtrage et troncature
+# But : couper les lectures et éliminer celles de mauvaise qualité.
+filtFs18S <- file.path(path18S, "filtered", paste0(sample.names18S, "_F_filt.fastq.gz"))   # file.path() : fabrique un chemin de fichier
+filtRs18S <- file.path(path18S, "filtered", paste0(sample.names18S, "_R_filt.fastq.gz"))
+names(filtFs18S) <- sample.names18S
+names(filtRs18S) <- sample.names18S
+
+# filterAndTrim() : truncLen = longueurs de coupe (valeurs de l'article pour le 18S) ; maxN = 0 : aucune base N ;
+# maxEE = 2 : max 2 erreurs attendues par lecture ; truncQ = 2 : coupe à la 1re base de mauvaise qualité ;
+# rm.phix : retire le PhiX (contrôle de séquençage)
+
+out18S <- filterAndTrim(fnFs18S, filtFs18S, fnRs18S, filtRs18S, truncLen = c(210, 190),
+                        maxN = 0, maxEE = c(2, 2), truncQ = 2, rm.phix = TRUE,
+                        compress = TRUE, multithread = FALSE)
+head(out18S)
+```
+
+
+
+```{r}
+# 4. Taux d'erreur
+# But : apprendre les erreurs du séquenceur 
+errF18S <- learnErrors(filtFs18S, multithread = TRUE)   # learnErrors() : estime la probabilité d'erreur de chaque substitution
+errR18S <- learnErrors(filtRs18S, multithread = TRUE)
+saveRDS(errF18S, "errF18S.rds"); saveRDS(errR18S, "errR18S.rds")   # saveRDS() : sauvegarde l'objet dans un fichier
+plotErrors(errF18S, nominalQ = TRUE)   # points = erreurs observées, ligne noire = modèle : doit décroître avec la qualité
+```
+
+```{r}
+# 5. Inférence des ASV
+# But : séparer les vraies séquences des erreurs de séquençage .
+dadaFs18S <- dada(filtFs18S, err = errF18S, multithread = TRUE)   # dada() : algorithme principal de débruitage
+dadaRs18S <- dada(filtRs18S, err = errR18S, multithread = TRUE)
+saveRDS(dadaFs18S, "dadaFs18S.rds"); saveRDS(dadaRs18S, "dadaRs18S.rds")
+dadaFs18S[[1]]   # résumé du 1er échantillon : nombre de variantes trouvées
+
+```
+
+
+```{r}
+# 6. Fusion des lectures forward et reverse
+# But : réunir chaque paire grâce à leur zone de chevauchement.
+mergers18S <- mergePairs(dadaFs18S, filtFs18S, dadaRs18S, filtRs18S, verbose = TRUE)   # mergePairs() : fusionne les paires
+head(mergers18S[[1]])
+# Contrôle (hors tutoriel) : part des lectures débruitées qui ont été fusionnées. Si < 0,5, le V9 est plus court que les lectures.
+summary(sapply(mergers18S, function(x) sum(getUniques(x))) / sapply(dadaFs18S, function(x) sum(getUniques(x))))
+
+```
+
+
+```{r}
+# 7. Table des séquences
+# But : construire le tableau échantillons x ASV.
+seqtab18S <- makeSequenceTable(mergers18S)   # makeSequenceTable() : nombre de lectures de chaque ASV dans chaque échantillon
+dim(seqtab18S)                                # dim() : nombre d'échantillons et d'ASV
+table(nchar(getSequences(seqtab18S)))        # longueurs des ASV : pour le V9, on attend des séquences courtes
+```
+
+
+```{r}
+# 8. Suppression des chimères
+# But : retirer les séquences artificielles formées pendant la PCR.
+# (l'article a utilisé minFoldParentOverAbundance = 4 ; on garde le réglage par défaut du tutoriel)
+seqtab.nochim18S <- removeBimeraDenovo(seqtab18S, method = "consensus", multithread = TRUE, verbose = TRUE)
+dim(seqtab.nochim18S)
+sum(seqtab.nochim18S) / sum(seqtab18S)   # part des lectures conservées
+```
+
+
+```{r}
+# 9. Suivi des lectures
+# But : voir combien de lectures restent après chaque étape.
+getN18S <- function(x) sum(getUniques(x))   # getN18S() : fonction qui compte le nombre total de lectures
+track18S <- cbind(out18S, sapply(dadaFs18S, getN18S), sapply(dadaRs18S, getN18S), sapply(mergers18S, getN18S), rowSums(seqtab.nochim18S))
+colnames(track18S) <- c("input", "filtered", "denoisedF", "denoisedR", "merged", "nonchim")
+rownames(track18S) <- sample.names18S
+head(track18S)
+```
+
+
+```{r}
+# 10. Taxonomie 
+# assignTaxonomy() avec SILVA, comme pour le 16S
+taxa18S_silva <- assignTaxonomy(seqtab.nochim18S, "/home/rstudio/tutoriel_dada2/silva_nr99_v138.2_toGenus_trainset.fa.gz?download=1", multithread = TRUE)
+table(taxa18S_silva[, "Kingdom"], useNA = "ifany")   # attendu : surtout "Eukaryota"
+# % des lectures par règne
+round(100 * tapply(colSums(seqtab.nochim18S), taxa18S_silva[, "Kingdom"], sum) / sum(seqtab.nochim18S), 1)
+```
+```{r}
+# Phylums des ASV classées "Bacteria" dans le 18S : si ce sont surtout des Firmicutes, ce sont des bactéries vaginales amplifiées par erreur
+head(sort(table(taxa18S_silva[taxa18S_silva[, "Kingdom"] %in% "Bacteria", "Phylum"]), decreasing = TRUE), 3)
+```
+```{r}
+taxa18S <- taxa18S_silva
+saveRDS(taxa18S, "taxa18S_silva.rds")   # saveRDS() : sauvegarde l'objet dans un fichier
+```
+
+```{r}
+# 11. Contrôle des lectures (hors tutoriel)
+# But : regarder le début des lectures (amorce ?) et la présence de l'adaptateur Illumina.
+library(ShortRead)                                              # lire les fichiers fastq
+lect_F <- as.character(sread(readFastq(fnFs18S[1])))           # readFastq() lit le fichier ; sread() extrait les séquences
+head(sort(table(substr(lect_F, 1, 20)), decreasing = TRUE), 5)  # débuts de lecture les plus fréquents
+mean(grepl("CTGTCTCTTATACACATCT", lect_F, fixed = TRUE))       # part des lectures qui contiennent l'adaptateur Nextera
+
+```
+```{r}
+# 12. Phyloseq (comme dans le tutoriel)
+# But : réunir table d'ASV, données des échantillons et taxonomie dans un seul objet.
+library(phyloseq)
+library(Biostrings)
+theme_set(theme_bw())
+
+if (!exists("meta")) stop("Lancer d'abord la section 1 du script 16S (fabrication de 'meta' : SRA + groupes)")
+metadata <- meta                                        # données des échantillons (groupes CC / DC / PC...)
+metadata_18s <- metadata[rownames(seqtab.nochim18S), ]  # même ordre que les échantillons de la table
+
+# phyloseq() : réunit les trois tableaux
+ps_18s <- phyloseq(otu_table(seqtab.nochim18S, taxa_are_rows = FALSE), sample_data(metadata_18s), tax_table(taxa18S))
+dna18S <- Biostrings::DNAStringSet(taxa_names(ps_18s))   # séquences ADN des ASV, gardées à part
+names(dna18S) <- taxa_names(ps_18s)
+ps_18s <- merge_phyloseq(ps_18s, dna18S)
+taxa_names(ps_18s) <- paste0("ASV18_", seq(ntaxa(ps_18s)))   # ASV18_1, ASV18_2...
+ps_18s
+
+plot_richness(ps_18s, x = "Subgroup", measures = c("Shannon", "Simpson"), color = "Subgroup")   # diversité alpha par groupe
+
+ps.prop18 <- transform_sample_counts(ps_18s, function(otu) otu / sum(otu))   # abondances relatives
+ord.nmds.bray18 <- ordinate(ps.prop18, method = "NMDS", distance = "bray")     # ordination NMDS (Bray-Curtis)
+plot_ordination(ps.prop18, ord.nmds.bray18, color = "Subgroup", title = "Bray NMDS 18S")
+
+# Les 20 ASV les plus abondantes ; plot_bar() supprime les rangs entièrement vides, donc on prend
+# le rang le plus précis nommé pour au moins 10 ASV sur 20
+top20_18 <- names(sort(taxa_sums(ps_18s), decreasing = TRUE))[1:20]
+ps.top20_18 <- prune_taxa(top20_18, transform_sample_counts(ps_18s, function(OTU) OTU / sum(OTU)))
+n_nommes <- colSums(!is.na(tax_table(ps.top20_18)))          # colSums() : nombre d'ASV nommées à chaque rang
+rang_plot <- tail(names(n_nommes)[n_nommes >= 10], 1)
+if (length(rang_plot) == 0) rang_plot <- names(n_nommes)[n_nommes > 0][1]
+rang_plot
+plot_bar(ps.top20_18, x = "ID", fill = rang_plot) + facet_wrap(~Subgroup, scales = "free_x")
+```
+
+ 
+
